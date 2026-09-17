@@ -1,0 +1,53 @@
+# Netlify Configuration — LeadFrog
+# Powered by Udaan Creatives & Advisory
+
+[build]
+  command = "echo 'No build needed'"
+  # Only this folder is served. Source, SQL migrations and logs stay outside
+  # it, so they can never be downloaded from the live site.
+  publish = "public"
+
+# Local dev server. It loads .env.local automatically. framework = "#static"
+# stops the CLI guessing a framework — without it, it mistakes this for an Expo
+# app and tries to run `expo start`.
+[dev]
+  framework = "#static"
+  publish = "public"
+  port = 8888
+  functions = "netlify/functions"
+
+# Security Headers
+[[headers]]
+  for = "/*"
+  [headers.values]
+    # Content Security Policy
+    Content-Security-Policy = "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://*.supabase.co; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self' https://*.supabase.co https://*.supabase.in; frame-src 'self' https://calendar.google.com;"
+    # HSTS — enforce HTTPS
+    Strict-Transport-Security = "max-age=31536000; includeSubDomains; preload"
+    # Prevent clickjacking
+    X-Frame-Options = "SAMEORIGIN"
+    # Prevent MIME sniffing
+    X-Content-Type-Options = "nosniff"
+    # Referrer Policy
+    Referrer-Policy = "strict-origin-when-cross-origin"
+    # Permissions Policy
+    Permissions-Policy = "camera=(), microphone=(), geolocation=()"
+    # XSS Protection
+    X-XSS-Protection = "1; mode=block"
+
+# Cache static assets (short cache during development)
+[[headers]]
+  for = "*.css"
+  [headers.values]
+    Cache-Control = "public, max-age=0, must-revalidate"
+
+[[headers]]
+  for = "*.js"
+  [headers.values]
+    Cache-Control = "public, max-age=0, must-revalidate"
+
+# SPA fallback
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
