@@ -32,6 +32,16 @@ const TIER_LIMITS = {
     premium: 30
 };
 
+// Accounts that own this tool and are never billed or throttled by it. Set
+// AGENCY_EMAILS on the deployment as a comma-separated list to change it
+// without a code change; the default is the address the product is run from.
+const AGENCY_EMAILS = new Set(
+    (process.env.AGENCY_EMAILS || 'creative.udaann@gmail.com')
+        .split(',')
+        .map(e => e.trim().toLowerCase())
+        .filter(Boolean)
+);
+
 // Best-effort throttle. Netlify may run several instances, so this narrows
 // abuse rather than eliminating it — the auth check below is the real gate.
 const HOUR = 60 * 60 * 1000;
@@ -202,8 +212,18 @@ exports.handler = async function (event) {
     }
 
     // ── Tier & limits ──
-    let tier = 'free', demoUsed = false;
+    let tier = 'free', demoUsed = false, isAgency = false;
     if (user) {
+        // The agency that owns this tool is checked here, against the email
+        // Supabase returned for the token — not against the profiles table. The
+        // database whitelist in 003_paywall.sql fires on user insert and is
+        // backfilled once, so it misses anyone who signed up between the two,
+        // and it is silent when it misses: the owner simply gets locked out
+        // after one audit, mid-demo, with no indication why. This check cannot
+        // miss, needs no migration, and is unspoofable from the browser because
+        // the email comes from Supabase rather than from the request.
+        isAgency = AGENCY_EMAILS.has(String(user.email || '').trim().toLowerCase());
+
         try {
             const url = `${process.env.SUPABASE_URL}/rest/v1/profiles?id=eq.${user.id}&select=tier,demo_used`;
             const res = await fetch(url, {
@@ -220,21 +240,29 @@ exports.handler = async function (event) {
             console.warn('Could not fetch tier:', e.message);
         }
 
-        // Check daily scan limit
-        const limits = TIER_LIMITS;
-        const maxScans = limits[tier] || 1;
+        if (isAgency) {
+            tier = 'premium';
+            demoUsed = false;
+        }
+
+        // Check daily scan limit. The agency runs the demos this product is
+        // sold on, so it is not rate-limited here — the real ceiling on its
+        // usage is the upstream provider's plan, not a number in this file.
+        const maxScans = TIER_LIMITS[tier] || 1;
         const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-        try {
-            const url = `${process.env.SUPABASE_URL}/rest/v1/audits?user_id=eq.${user.id}&created_at=gte.${since}&select=*&count=exact&head=true`;
-            const res = await fetch(url, {
-                headers: { Authorization: `Bearer ${token}`, apikey: process.env.SUPABASE_ANON_KEY }
-            });
-            const count = res.headers.get('content-range') ? parseInt(res.headers.get('content-range').split('/')[1], 10) : 0;
-            if (count >= maxScans) {
-                return fail(429, 'limit_reached', `Your ${tier.toUpperCase()} plan allows ${maxScans} audit${maxScans > 1 ? 's' : ''} per 24 hours.`);
+        if (!isAgency) {
+            try {
+                const url = `${process.env.SUPABASE_URL}/rest/v1/audits?user_id=eq.${user.id}&created_at=gte.${since}&select=*&count=exact&head=true`;
+                const res = await fetch(url, {
+                    headers: { Authorization: `Bearer ${token}`, apikey: process.env.SUPABASE_ANON_KEY }
+                });
+                const count = res.headers.get('content-range') ? parseInt(res.headers.get('content-range').split('/')[1], 10) : 0;
+                if (count >= maxScans) {
+                    return fail(429, 'limit_reached', `Your ${tier.toUpperCase()} plan allows ${maxScans} audit${maxScans > 1 ? 's' : ''} per 24 hours.`);
+                }
+            } catch (e) {
+                console.warn('Could not check scan limit:', e.message);
             }
-        } catch (e) {
-            console.warn('Could not check scan limit:', e.message);
         }
 
         // Free users get one demo audit, then must upgrade

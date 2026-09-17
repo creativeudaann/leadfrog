@@ -18,6 +18,18 @@ try {
     console.warn('Supabase not initialized:', e.message);
 }
 
+// ── Agency accounts ──
+// The team that runs LeadFrog is never metered by it. Kept in step with
+// AGENCY_EMAILS in netlify/functions/analyze.js — the copy there is the one
+// that decides, checked against the email Supabase returns for the token. This
+// copy only skips the client-side courtesy limits, so editing it in devtools
+// buys nothing.
+const AGENCY_EMAILS = ['creative.udaann@gmail.com'];
+
+function isAgencyAccount(email) {
+    return AGENCY_EMAILS.includes(String(email || '').trim().toLowerCase());
+}
+
 // ── Authorized Platforms ──
 const AUTHORIZED_PLATFORMS = {
     instagram: {
@@ -288,25 +300,30 @@ async function analyzeProfile() {
     const userId = session.user.id;
 
     // ── Tier & daily scan allowance ──
-    const limits = { free: 1, basic: 3, premium: 5 };
-    let tier = 'free';
-    const { data: profileRow } = await supabaseClient
-        .from('profiles').select('tier').eq('id', userId).maybeSingle();
-    if (profileRow && profileRow.tier) tier = profileRow.tier;
-    const maxScans = limits[tier] || 1;
+    // This gate is a courtesy: it saves a round trip and gives a better message
+    // than a 429 would. The function enforces the same rules again against a
+    // token it verifies itself, so nothing here is load-bearing for security.
+    if (!isAgencyAccount(session.user.email)) {
+        const limits = { free: 1, basic: 3, premium: 30 };
+        let tier = 'free';
+        const { data: profileRow } = await supabaseClient
+            .from('profiles').select('tier').eq('id', userId).maybeSingle();
+        if (profileRow && profileRow.tier) tier = profileRow.tier;
+        const maxScans = limits[tier] || 1;
 
-    const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-    const { count, error: countError } = await supabaseClient
-        .from('audits')
-        .select('*', { count: 'exact', head: true })
-        .eq('user_id', userId)
-        .gte('created_at', since);
+        const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+        const { count, error: countError } = await supabaseClient
+            .from('audits')
+            .select('*', { count: 'exact', head: true })
+            .eq('user_id', userId)
+            .gte('created_at', since);
 
-    if (countError) {
-        console.warn('Could not read scan history:', countError.message);
-    } else if ((count || 0) >= maxScans) {
-        showError(`Limit reached — your ${tier.toUpperCase()} plan allows ${maxScans} audit${maxScans > 1 ? 's' : ''} per 24 hours.`);
-        return;
+        if (countError) {
+            console.warn('Could not read scan history:', countError.message);
+        } else if ((count || 0) >= maxScans) {
+            showError(`Limit reached — your ${tier.toUpperCase()} plan allows ${maxScans} audit${maxScans > 1 ? 's' : ''} per 24 hours.`);
+            return;
+        }
     }
 
     // Client-side throttle (comfort only — the function enforces the real one)
@@ -609,15 +626,16 @@ async function downloadReport() {
     if (downloadBtn) downloadBtn.disabled = true;
 
     try {
-        // Check tier and download limits
+        // Check tier and download limits. The agency sends these PDFs out as
+        // its own sales collateral, so it is not metered on them.
         const { data: profile } = await supabaseClient
             .from('profiles')
             .select('tier')
             .eq('id', userId)
             .single();
 
-        const tier = profile?.tier || 'free';
-        const limits = { free: 1, basic: 10, premium: null };
+        const tier = isAgencyAccount(session.user.email) ? 'premium' : (profile?.tier || 'free');
+        const limits = { free: 1, basic: 10, premium: null }; // null = unmetered
         const limit = limits[tier];
 
         if (limit !== null) {

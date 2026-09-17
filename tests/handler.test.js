@@ -194,5 +194,75 @@ const parse = res => ({ status: res.statusCode, body: JSON.parse(res.body) });
         delete process.env.ANALYSIS_RATE_LIMIT;
     });
 
+    console.log('\nAgency whitelist');
+
+    // Stands in for Supabase: identifies the token holder, then answers the
+    // profiles lookup with the worst case — free tier, demo already spent.
+    // Everything else falls through to the real handler.
+    function stubSupabase(email) {
+        const realFetch = global.fetch;
+        process.env.SUPABASE_URL = 'https://stub.supabase.co';
+        process.env.SUPABASE_ANON_KEY = 'stub-anon-key';
+        global.fetch = async (url) => {
+            const u = String(url);
+            if (u.includes('/auth/v1/user')) {
+                return { ok: true, status: 200, json: async () => ({ id: 'user-1', email }) };
+            }
+            if (u.includes('/rest/v1/profiles')) {
+                return { ok: true, status: 200, json: async () => ([{ tier: 'free', demo_used: true }]) };
+            }
+            return {
+                ok: true, status: 200,
+                headers: { get: () => '0-0/99' },      // 99 audits in the last day
+                json: async () => ([])
+            };
+        };
+        return () => { global.fetch = realFetch; };
+    }
+
+    await test('a spent free account is refused', async () => {
+        delete process.env.ALLOW_ANONYMOUS_ANALYSIS;
+        const restore = stubSupabase('someone.else@example.com');
+        try {
+            const r = parse(await call(
+                { platform: 'instagram', username: 'udaancreatives' },
+                { authorization: 'Bearer token' }
+            ));
+            assert.strictEqual(r.status, 429);
+            assert.strictEqual(r.body.code, 'limit_reached');
+        } finally { restore(); }
+    });
+
+    await test('the agency email is never metered, whatever the database says', async () => {
+        delete process.env.ALLOW_ANONYMOUS_ANALYSIS;
+        const restore = stubSupabase('creative.udaann@gmail.com');
+        try {
+            const r = parse(await call(
+                { platform: 'instagram', username: 'udaancreatives' },
+                { authorization: 'Bearer token' }
+            ));
+            // Same free/spent profile row as the case above, which was refused.
+            // This one has to get past both gates on the strength of its email.
+            assert.notStrictEqual(r.body.code, 'limit_reached', 'agency was rate-limited');
+            assert.notStrictEqual(r.body.code, 'demo_exhausted', 'agency lost its demo');
+            assert.strictEqual(r.status, 200);
+            assert.strictEqual(r.body.tier, 'premium', 'agency was not promoted to premium');
+        } finally { restore(); }
+    });
+
+    await test('the whitelist ignores case and stray whitespace', async () => {
+        delete process.env.ALLOW_ANONYMOUS_ANALYSIS;
+        const restore = stubSupabase('  Creative.Udaann@Gmail.com  ');
+        try {
+            const r = parse(await call(
+                { platform: 'instagram', username: 'udaancreatives' },
+                { authorization: 'Bearer token' }
+            ));
+            assert.strictEqual(r.body.tier, 'premium', 'a padded, mixed-case agency email was not recognised');
+        } finally { restore(); }
+    });
+
+    process.env.ALLOW_ANONYMOUS_ANALYSIS = 'true';
+
     console.log('\n' + passed + ' assertions passed' + (process.exitCode ? ', SOME FAILED' : ', 0 failed'));
 })();
