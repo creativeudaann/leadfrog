@@ -228,8 +228,10 @@ const parse = res => ({ status: res.statusCode, body: JSON.parse(res.body) });
                 { platform: 'instagram', username: 'udaancreatives' },
                 { authorization: 'Bearer token' }
             ));
-            assert.strictEqual(r.status, 429);
-            assert.strictEqual(r.body.code, 'limit_reached');
+            // demo_exhausted, not limit_reached: the demo gate runs first now.
+            // The ordering test further down says why that matters.
+            assert.strictEqual(r.status, 403);
+            assert.strictEqual(r.body.code, 'demo_exhausted');
         } finally { restore(); }
     });
 
@@ -389,6 +391,88 @@ const parse = res => ({ status: res.statusCode, body: JSON.parse(res.body) });
             // Failing closed must not lock out the one account whose
             // entitlement is decided by its email rather than by a table.
             assert.notStrictEqual(r.body.code, 'usage_unavailable', 'the agency was refused over a database it does not consult');
+        } finally { restore(); }
+    });
+
+    console.log('\nThe queries are ones the database will accept');
+
+    // Every other stub in this file answers any URL at all with a count, so a
+    // query string PostgREST would reject passed the whole suite while failing
+    // every real request. `&count=exact&head=true` was exactly that: those are
+    // supabase-js *client* options, and in a query string PostgREST reads
+    // count=exact as a filter on a column named "count" --
+    //
+    //     400 {"code":"PGRST100","message":"failed to parse filter (exact)"}
+    //
+    // -- so the count came back null on every call, for every user, forever.
+    // This stub parses the URL the way PostgREST does instead of ignoring it.
+    const PGRST_RESERVED = new Set(['select', 'order', 'limit', 'offset', 'on_conflict', 'columns']);
+
+    function stubPostgrest(profileRow) {
+        const realFetch = global.fetch;
+        process.env.SUPABASE_URL = 'https://stub.supabase.co';
+        process.env.SUPABASE_ANON_KEY = 'stub-anon-key';
+        global.fetch = async (url, opts = {}) => {
+            const u = new URL(String(url));
+            if (u.pathname.startsWith('/auth/v1/user')) {
+                return { ok: true, status: 200, json: async () => ({ id: 'pgrst-user', email: 'paying@example.com' }) };
+            }
+            // Any parameter that is not reserved has to read `column=operator.value`.
+            for (const [key, value] of u.searchParams) {
+                if (PGRST_RESERVED.has(key)) continue;
+                if (!/^[a-z]+\./.test(value)) {
+                    return {
+                        ok: false, status: 400, headers: { get: () => null },
+                        json: async () => ({ code: 'PGRST100', message: `failed to parse filter (${value})` })
+                    };
+                }
+            }
+            if (u.pathname === '/rest/v1/profiles') {
+                return { ok: true, status: 200, headers: { get: () => null }, json: async () => ([profileRow]) };
+            }
+            if (u.pathname === '/rest/v1/audit_runs' && String(opts.method || 'GET').toUpperCase() !== 'POST') {
+                // PostgREST returns a count only when one was asked for, and the
+                // only way to ask for one is the Prefer header.
+                const prefer = String((opts.headers && (opts.headers.Prefer || opts.headers.prefer)) || '');
+                const counted = /count=exact/.test(prefer);
+                return {
+                    ok: true, status: 200,
+                    headers: { get: h => (String(h).toLowerCase() === 'content-range' && counted ? '*/0' : null) },
+                    json: async () => ([])
+                };
+            }
+            return { ok: true, status: 200, headers: { get: () => null }, json: async () => ([]) };
+        };
+        return () => { global.fetch = realFetch; };
+    }
+
+    await test('the daily count is asked for in a way PostgREST will answer', async () => {
+        delete process.env.ALLOW_ANONYMOUS_ANALYSIS;
+        const restore = stubPostgrest({ tier: 'premium', demo_used: false });
+        try {
+            const r = parse(await call(
+                { platform: 'instagram', username: 'udaancreatives' },
+                { authorization: 'Bearer token' }
+            ));
+            assert.strictEqual(r.status, 200,
+                'the count query was refused by a stub that parses URLs the way PostgREST does: ' + JSON.stringify(r.body));
+        } finally { restore(); }
+    });
+
+    await test('a spent free demo says upgrade, not "come back tomorrow"', async () => {
+        delete process.env.ALLOW_ANONYMOUS_ANALYSIS;
+        const restore = stubPostgrest({ tier: 'free', demo_used: true });
+        try {
+            const r = parse(await call(
+                { platform: 'instagram', username: 'udaancreatives' },
+                { authorization: 'Bearer token' }
+            ));
+            // TIER_LIMITS.free is 1, so the daily limit would catch this user
+            // too -- and send them away for 24 hours to wait for an audit that
+            // is never coming back. Upgrading is the only thing that helps.
+            assert.strictEqual(r.status, 403);
+            assert.strictEqual(r.body.code, 'demo_exhausted',
+                'a spent one-time demo was reported as a daily rate limit');
         } finally { restore(); }
     });
 

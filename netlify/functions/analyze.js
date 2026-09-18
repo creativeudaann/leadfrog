@@ -156,14 +156,33 @@ async function readEntitlement(token, userId) {
 // anyone who blocked that one request kept a permanent count of zero and an
 // allowance that never ran out. A meter the metered party fills in is not a
 // meter.
+//
+// The count is requested with a HEAD and `Prefer: count=exact`, which is the
+// only way PostgREST accepts. `count` and `head` are supabase-js *client*
+// options; written into the query string instead, PostgREST reads `count=exact`
+// as a filter on a column named "count" and answers
+//
+//     400  {"code":"PGRST100","message":"failed to parse filter (exact)"}
+//
+// This function did exactly that, so it returned null on every call. Paired
+// with the old fail-open handler, which read a missing Content-Range as zero,
+// it was a second and entirely separate cause of the unlimited free audits —
+// one that survived the schema being repaired. The agency branch returns before
+// this is ever called, so the only account that could have noticed was the one
+// account it never runs for.
 async function countRecentAudits(token, userId) {
     if (!process.env.SUPABASE_URL || !process.env.SUPABASE_ANON_KEY) return null;
     const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
     try {
         const url = `${process.env.SUPABASE_URL}/rest/v1/audit_runs?user_id=eq.${userId}` +
-            `&created_at=gte.${since}&select=id&count=exact&head=true`;
+            `&created_at=gte.${encodeURIComponent(since)}&select=id`;
         const res = await fetch(url, {
-            headers: { Authorization: `Bearer ${token}`, apikey: process.env.SUPABASE_ANON_KEY }
+            method: 'HEAD',
+            headers: {
+                Authorization: `Bearer ${token}`,
+                apikey: process.env.SUPABASE_ANON_KEY,
+                Prefer: 'count=exact'
+            }
         });
         if (!res.ok) {
             console.error(`scan-count lookup failed: audit_runs returned ${res.status}`);
@@ -349,16 +368,23 @@ exports.handler = async function (event) {
             tier = entitlement.tier;
             demoUsed = entitlement.demoUsed;
 
+            // The demo gate goes first, and the order is the whole point.
+            // TIER_LIMITS.free is 1, so a free user who has spent their demo
+            // trips the daily limit on the same request — and "your FREE plan
+            // allows 1 audit per 24 hours" tells them to come back tomorrow,
+            // when the truth is the demo is one-time and they need to upgrade.
+            // That is the moment the upgrade prompt exists for, and it was
+            // being answered with a message that sends them away instead.
+            // It also saves the count round trip for a user already refused.
+            if (tier === 'free' && demoUsed) {
+                return fail(403, 'demo_exhausted', 'Your free demo audit is used. Upgrade to Premium to continue analyzing profiles.');
+            }
+
             const maxScans = TIER_LIMITS[tier] || 1;
             const usedToday = await countRecentAudits(token, user.id);
             if (usedToday === null) return fail(503, 'usage_unavailable', USAGE_UNAVAILABLE);
             if (usedToday >= maxScans) {
                 return fail(429, 'limit_reached', `Your ${tier.toUpperCase()} plan allows ${maxScans} audit${maxScans > 1 ? 's' : ''} per 24 hours.`);
-            }
-
-            // Free users get one demo audit, then must upgrade
-            if (tier === 'free' && demoUsed) {
-                return fail(403, 'demo_exhausted', 'Your free demo audit is used. Upgrade to Premium to continue analyzing profiles.');
             }
         }
     }

@@ -330,9 +330,19 @@ async function analyzeProfile() {
         const limits = { free: 1, basic: 3, premium: 30 };
         let tier = 'free';
         const { data: profileRow } = await supabaseClient
-            .from('profiles').select('tier').eq('id', userId).maybeSingle();
+            .from('profiles').select('tier, demo_used').eq('id', userId).maybeSingle();
         if (profileRow && profileRow.tier) tier = profileRow.tier;
         const maxScans = limits[tier] || 1;
+
+        // Demo first, matching the order the function uses. A free user has an
+        // allowance of exactly 1, so the daily-limit branch below would catch
+        // them too — and tell them to come back in 24 hours for an audit that
+        // is never coming back. Upgrading is the only thing that helps, so that
+        // is what the message has to say.
+        if (tier === 'free' && profileRow && profileRow.demo_used) {
+            showError('Your free demo audit is used. Upgrade to Premium to continue analyzing profiles.');
+            return;
+        }
 
         // audit_runs, not audits: the function writes audit_runs itself, so it
         // is the same number the server will check a moment from now. Reading
