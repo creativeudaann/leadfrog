@@ -41,8 +41,6 @@ project. `public.profiles` does not exist there. Every plan lookup answers:
 3. **Deploy `netlify/functions/analyze.js`** (the paywall now fails closed) and
    **`public/app.js`**.
 
-### Also worth knowing
-
 ### Enabling Google sign-in
 
 It is currently **off** (`"google": false` in the project's auth settings), so
@@ -92,8 +90,6 @@ Until that flips, `app.js` now checks the same endpoint before navigating and
 shows *"Google sign-in is not available yet — please use email below"* inside
 the modal. Previously the click threw the visitor off the site onto a raw
 Supabase `404 Unsupported provider` page with no way back.
-- A test account, `probe-leadfrog-test@example.com`, was created against the
-  live project while diagnosing this. Delete it from Authentication → Users.
 
 ### What changed in the code
 
