@@ -95,6 +95,13 @@ async function getUser(authHeader) {
     }
 }
 
+// Shown when the entitlement store cannot be read. It names the operator's
+// problem rather than the caller's, because "try again later" sent to a paying
+// user who is not at their limit is a lie that costs a support ticket.
+const USAGE_UNAVAILABLE =
+    'Your plan could not be checked right now, so this audit was not run. This is a problem on our side, ' +
+    'not with your account — nothing was counted against your allowance. Please try again shortly.';
+
 const AUTH_FAILURES = {
     unconfigured: [503, 'server_unconfigured',
         'This deployment cannot verify sign-ins: SUPABASE_URL and SUPABASE_ANON_KEY are not set on the ' +
@@ -105,6 +112,104 @@ const AUTH_FAILURES = {
         'Could not reach the account service to check your sign-in. Try again in a moment.'],
     no_token: [401, 'auth_required', 'Sign in to run an audit.']
 };
+
+// ── Usage lookups ──
+//
+// Both of these return null on any failure, and the caller refuses the request
+// when they do. That is deliberate. They used to swallow every error and hand
+// back the defaults — tier "free", demo unused, zero audits today — which is
+// indistinguishable from a brand-new account, so a database that could not be
+// read granted an unlimited free tier to everyone instead of raising an alarm.
+
+// The caller's plan and whether the free demo has been spent.
+// { tier, demoUsed } on success, null if the database could not be read.
+// A missing row is a success: a user whose profile was never created is
+// treated as new, which is the safe reading for a row that does not exist.
+async function readEntitlement(token, userId) {
+    if (!process.env.SUPABASE_URL || !process.env.SUPABASE_ANON_KEY) return null;
+    try {
+        const url = `${process.env.SUPABASE_URL}/rest/v1/profiles?id=eq.${userId}&select=tier,demo_used`;
+        const res = await fetch(url, {
+            headers: { Authorization: `Bearer ${token}`, apikey: process.env.SUPABASE_ANON_KEY }
+        });
+        if (!res.ok) {
+            console.error(`entitlement lookup failed: profiles returned ${res.status}`);
+            return null;
+        }
+        const rows = await res.json();
+        if (!Array.isArray(rows)) return null;
+        if (rows.length === 0) return { tier: 'free', demoUsed: false };
+        return { tier: rows[0].tier || 'free', demoUsed: rows[0].demo_used || false };
+    } catch (e) {
+        console.error('entitlement lookup failed:', e.message);
+        return null;
+    }
+}
+
+// Audits this account has run in the last 24h, or null if that cannot be
+// counted. An absent Content-Range is a failure, not a count of zero — that
+// header is how PostgREST answers a HEAD count, so a response without one did
+// not answer the question.
+//
+// The count comes from audit_runs, which this function writes itself. It used
+// to come from `audits`, which the browser writes after a report renders — so
+// anyone who blocked that one request kept a permanent count of zero and an
+// allowance that never ran out. A meter the metered party fills in is not a
+// meter.
+async function countRecentAudits(token, userId) {
+    if (!process.env.SUPABASE_URL || !process.env.SUPABASE_ANON_KEY) return null;
+    const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    try {
+        const url = `${process.env.SUPABASE_URL}/rest/v1/audit_runs?user_id=eq.${userId}` +
+            `&created_at=gte.${since}&select=id&count=exact&head=true`;
+        const res = await fetch(url, {
+            headers: { Authorization: `Bearer ${token}`, apikey: process.env.SUPABASE_ANON_KEY }
+        });
+        if (!res.ok) {
+            console.error(`scan-count lookup failed: audit_runs returned ${res.status}`);
+            return null;
+        }
+        const range = res.headers.get('content-range');
+        const total = range ? parseInt(String(range).split('/')[1], 10) : NaN;
+        if (!Number.isFinite(total)) {
+            console.error('scan-count lookup failed: no usable Content-Range on the audit_runs count');
+            return null;
+        }
+        return total;
+    } catch (e) {
+        console.error('scan-count lookup failed:', e.message);
+        return null;
+    }
+}
+
+// Spend one of the caller's audits. Called once the analysis has succeeded and
+// before the response goes out, so aborting the request cannot avoid it: the
+// function runs to completion whether or not the browser is still listening.
+// Returns false if the row did not land — the caller says so rather than
+// serving a report it could not charge for.
+async function recordRun(token, userId, platform, handle) {
+    if (!process.env.SUPABASE_URL || !process.env.SUPABASE_ANON_KEY) return false;
+    try {
+        const res = await fetch(`${process.env.SUPABASE_URL}/rest/v1/audit_runs`, {
+            method: 'POST',
+            headers: {
+                Authorization: `Bearer ${token}`,
+                apikey: process.env.SUPABASE_ANON_KEY,
+                'Content-Type': 'application/json',
+                Prefer: 'return=minimal'
+            },
+            body: JSON.stringify({ user_id: userId, platform, handle: handle.toLowerCase() })
+        });
+        if (!res.ok) {
+            console.error(`usage not recorded: audit_runs returned ${res.status}`);
+            return false;
+        }
+        return true;
+    } catch (e) {
+        console.error('usage not recorded:', e.message);
+        return false;
+    }
+}
 
 // Follower snapshots make growth measurable on the next run. Best effort:
 // if the table or the permissions are missing, growth stays "unavailable".
@@ -212,6 +317,14 @@ exports.handler = async function (event) {
     }
 
     // ── Tier & limits ──
+    //
+    // This whole block fails closed. Before, each lookup was wrapped in a
+    // try/catch that logged a warning and continued with the defaults, so a
+    // database the function could not read produced "free tier, demo unused,
+    // nothing audited today" — a free audit for every caller, every time,
+    // with nothing on the surface to show the paywall had stopped working.
+    // An audit costs a paid upstream call, so an entitlement that cannot be
+    // checked is refused, not assumed.
     let tier = 'free', demoUsed = false, isAgency = false;
     if (user) {
         // The agency that owns this tool is checked here, against the email
@@ -224,50 +337,29 @@ exports.handler = async function (event) {
         // the email comes from Supabase rather than from the request.
         isAgency = AGENCY_EMAILS.has(String(user.email || '').trim().toLowerCase());
 
-        try {
-            const url = `${process.env.SUPABASE_URL}/rest/v1/profiles?id=eq.${user.id}&select=tier,demo_used`;
-            const res = await fetch(url, {
-                headers: { Authorization: `Bearer ${token}`, apikey: process.env.SUPABASE_ANON_KEY }
-            });
-            if (res.ok) {
-                const rows = await res.json();
-                if (rows.length > 0) {
-                    tier = rows[0].tier || 'free';
-                    demoUsed = rows[0].demo_used || false;
-                }
-            }
-        } catch (e) {
-            console.warn('Could not fetch tier:', e.message);
-        }
-
         if (isAgency) {
+            // The agency runs the demos this product is sold on, so it is not
+            // metered here — the real ceiling on its usage is the upstream
+            // provider's plan, not a number in this file.
             tier = 'premium';
             demoUsed = false;
-        }
+        } else {
+            const entitlement = await readEntitlement(token, user.id);
+            if (!entitlement) return fail(503, 'usage_unavailable', USAGE_UNAVAILABLE);
+            tier = entitlement.tier;
+            demoUsed = entitlement.demoUsed;
 
-        // Check daily scan limit. The agency runs the demos this product is
-        // sold on, so it is not rate-limited here — the real ceiling on its
-        // usage is the upstream provider's plan, not a number in this file.
-        const maxScans = TIER_LIMITS[tier] || 1;
-        const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-        if (!isAgency) {
-            try {
-                const url = `${process.env.SUPABASE_URL}/rest/v1/audits?user_id=eq.${user.id}&created_at=gte.${since}&select=*&count=exact&head=true`;
-                const res = await fetch(url, {
-                    headers: { Authorization: `Bearer ${token}`, apikey: process.env.SUPABASE_ANON_KEY }
-                });
-                const count = res.headers.get('content-range') ? parseInt(res.headers.get('content-range').split('/')[1], 10) : 0;
-                if (count >= maxScans) {
-                    return fail(429, 'limit_reached', `Your ${tier.toUpperCase()} plan allows ${maxScans} audit${maxScans > 1 ? 's' : ''} per 24 hours.`);
-                }
-            } catch (e) {
-                console.warn('Could not check scan limit:', e.message);
+            const maxScans = TIER_LIMITS[tier] || 1;
+            const usedToday = await countRecentAudits(token, user.id);
+            if (usedToday === null) return fail(503, 'usage_unavailable', USAGE_UNAVAILABLE);
+            if (usedToday >= maxScans) {
+                return fail(429, 'limit_reached', `Your ${tier.toUpperCase()} plan allows ${maxScans} audit${maxScans > 1 ? 's' : ''} per 24 hours.`);
             }
-        }
 
-        // Free users get one demo audit, then must upgrade
-        if (tier === 'free' && demoUsed) {
-            return fail(403, 'demo_exhausted', 'Your free demo audit is used. Upgrade to Premium to continue analyzing profiles.');
+            // Free users get one demo audit, then must upgrade
+            if (tier === 'free' && demoUsed) {
+                return fail(403, 'demo_exhausted', 'Your free demo audit is used. Upgrade to Premium to continue analyzing profiles.');
+            }
         }
     }
 
@@ -353,13 +445,27 @@ exports.handler = async function (event) {
             });
         }
 
+        if (user && !isAgency) {
+            // Spend the audit before the report goes out. The agency is not
+            // metered, so it is not recorded either.
+            const recorded = await recordRun(token, user.id, platform, username);
+            if (!recorded) {
+                // The report is finished and free to give away at this point,
+                // which is exactly why it must not be: an allowance that cannot
+                // be decremented is an allowance that never runs out, and the
+                // upstream call it pays for has already been made. Refusing
+                // here costs this one report. Not refusing cost everything.
+                return fail(503, 'usage_unavailable', USAGE_UNAVAILABLE);
+            }
+        }
+
         if (user) {
             await writeSnapshot(token, platform, username, profile);
 
             // Mark demo as used for free users on their first audit
             if (tier === 'free' && !demoUsed) {
                 try {
-                    await fetch(`${process.env.SUPABASE_URL}/rest/v1/profiles?id=eq.${user.id}`, {
+                    const res = await fetch(`${process.env.SUPABASE_URL}/rest/v1/profiles?id=eq.${user.id}`, {
                         method: 'PATCH',
                         headers: {
                             Authorization: `Bearer ${token}`,
@@ -369,8 +475,14 @@ exports.handler = async function (event) {
                         },
                         body: JSON.stringify({ demo_used: true, demo_used_at: new Date().toISOString() })
                     });
+                    if (!res.ok) {
+                        // The demo gate is only as good as this write. If it
+                        // does not land, this user's next request looks like a
+                        // first visit — so it is an error, not a warning.
+                        console.error(`Could not mark demo as used: profiles PATCH returned ${res.status}`);
+                    }
                 } catch (e) {
-                    console.warn('Could not mark demo as used:', e.message);
+                    console.error('Could not mark demo as used:', e.message);
                 }
             }
         }

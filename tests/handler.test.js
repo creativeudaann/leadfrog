@@ -262,6 +262,136 @@ const parse = res => ({ status: res.statusCode, body: JSON.parse(res.body) });
         } finally { restore(); }
     });
 
+    console.log('\nThe paywall fails closed');
+
+    // The bug these cover: the migrations had never been run on the live
+    // database, so every entitlement lookup 404'd. Each one was caught, logged
+    // as a warning, and the request carried on with the new-user defaults —
+    // free tier, demo unused, nothing audited today. The paywall therefore
+    // approved everybody, and the only visible symptom was a 404 in the
+    // browser console. An audit costs a paid upstream call, so a plan that
+    // cannot be read has to stop the request, not wave it through.
+
+    // Supabase that authenticates the caller and then fails the given REST
+    // path the way a missing table does.
+    function stubBrokenRest(brokenPath, email = 'paying@example.com', status = 404) {
+        const realFetch = global.fetch;
+        process.env.SUPABASE_URL = 'https://stub.supabase.co';
+        process.env.SUPABASE_ANON_KEY = 'stub-anon-key';
+        global.fetch = async (url) => {
+            const u = String(url);
+            if (u.includes('/auth/v1/user')) {
+                return { ok: true, status: 200, json: async () => ({ id: 'broken-rest-user-' + email, email }) };
+            }
+            if (u.includes(brokenPath)) {
+                return {
+                    ok: false, status,
+                    headers: { get: () => null },
+                    json: async () => ({ code: 'PGRST205', message: "Could not find the table in the schema cache" })
+                };
+            }
+            return { ok: true, status: 200, headers: { get: () => '0-0/0' }, json: async () => ([]) };
+        };
+        return () => { global.fetch = realFetch; };
+    }
+
+    await test('a missing profiles table refuses the audit instead of granting one', async () => {
+        delete process.env.ALLOW_ANONYMOUS_ANALYSIS;
+        const restore = stubBrokenRest('/rest/v1/profiles');
+        try {
+            const r = parse(await call(
+                { platform: 'instagram', username: 'udaancreatives' },
+                { authorization: 'Bearer token' }
+            ));
+            assert.strictEqual(r.status, 503, 'an unreadable plan produced an audit');
+            assert.strictEqual(r.body.code, 'usage_unavailable');
+        } finally { restore(); }
+    });
+
+    await test('an uncountable scan history refuses the audit instead of granting one', async () => {
+        delete process.env.ALLOW_ANONYMOUS_ANALYSIS;
+        const restore = stubBrokenRest('/rest/v1/audit_runs?');
+        try {
+            const r = parse(await call(
+                { platform: 'instagram', username: 'udaancreatives' },
+                { authorization: 'Bearer token' }
+            ));
+            assert.strictEqual(r.status, 503, 'an uncountable history produced an audit');
+            assert.strictEqual(r.body.code, 'usage_unavailable');
+        } finally { restore(); }
+    });
+
+    await test('a count with no Content-Range is a failure, not zero audits used', async () => {
+        delete process.env.ALLOW_ANONYMOUS_ANALYSIS;
+        const realFetch = global.fetch;
+        process.env.SUPABASE_URL = 'https://stub.supabase.co';
+        process.env.SUPABASE_ANON_KEY = 'stub-anon-key';
+        global.fetch = async (url) => {
+            const u = String(url);
+            if (u.includes('/auth/v1/user')) {
+                return { ok: true, status: 200, json: async () => ({ id: 'no-range-user', email: 'paying@example.com' }) };
+            }
+            if (u.includes('/rest/v1/profiles')) {
+                return { ok: true, status: 200, json: async () => ([{ tier: 'free', demo_used: false }]) };
+            }
+            // 200, but without the header that carries the count.
+            return { ok: true, status: 200, headers: { get: () => null }, json: async () => ([]) };
+        };
+        try {
+            const r = parse(await call(
+                { platform: 'instagram', username: 'udaancreatives' },
+                { authorization: 'Bearer token' }
+            ));
+            assert.strictEqual(r.status, 503, 'a missing count was read as zero audits used');
+            assert.strictEqual(r.body.code, 'usage_unavailable');
+        } finally { global.fetch = realFetch; }
+    });
+
+    await test('a report is withheld when the usage meter will not accept the run', async () => {
+        delete process.env.ALLOW_ANONYMOUS_ANALYSIS;
+        const realFetch = global.fetch;
+        process.env.SUPABASE_URL = 'https://stub.supabase.co';
+        process.env.SUPABASE_ANON_KEY = 'stub-anon-key';
+        global.fetch = async (url, opts) => {
+            const u = String(url);
+            if (u.includes('/auth/v1/user')) {
+                return { ok: true, status: 200, json: async () => ({ id: 'unmetered-user', email: 'paying@example.com' }) };
+            }
+            if (u.includes('/rest/v1/profiles')) {
+                return { ok: true, status: 200, json: async () => ([{ tier: 'premium', demo_used: false }]) };
+            }
+            // Counting works; writing the run does not.
+            if (u.includes('/rest/v1/audit_runs') && opts && opts.method === 'POST') {
+                return { ok: false, status: 403, headers: { get: () => null }, json: async () => ({}) };
+            }
+            return { ok: true, status: 200, headers: { get: () => '0-0/0' }, json: async () => ([]) };
+        };
+        try {
+            const r = parse(await call(
+                { platform: 'instagram', username: 'udaancreatives' },
+                { authorization: 'Bearer token' }
+            ));
+            // The analysis succeeded; the meter did not. Handing the report
+            // over anyway is how one paid audit becomes an unlimited number.
+            assert.strictEqual(r.status, 503, 'an unrecordable audit was delivered anyway');
+            assert.strictEqual(r.body.code, 'usage_unavailable');
+        } finally { global.fetch = realFetch; }
+    });
+
+    await test('the agency is not blocked by a database it never needed', async () => {
+        delete process.env.ALLOW_ANONYMOUS_ANALYSIS;
+        const restore = stubBrokenRest('/rest/v1/', 'creative.udaann@gmail.com');
+        try {
+            const r = parse(await call(
+                { platform: 'instagram', username: 'udaancreatives' },
+                { authorization: 'Bearer token' }
+            ));
+            // Failing closed must not lock out the one account whose
+            // entitlement is decided by its email rather than by a table.
+            assert.notStrictEqual(r.body.code, 'usage_unavailable', 'the agency was refused over a database it does not consult');
+        } finally { restore(); }
+    });
+
     process.env.ALLOW_ANONYMOUS_ANALYSIS = 'true';
 
     console.log('\n' + passed + ' assertions passed' + (process.exitCode ? ', SOME FAILED' : ', 0 failed'));

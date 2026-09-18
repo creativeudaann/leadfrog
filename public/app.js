@@ -26,6 +26,29 @@ try {
 // buys nothing.
 const AGENCY_EMAILS = ['creative.udaann@gmail.com'];
 
+// Is the Google provider switched on for this Supabase project? Answered by
+// the project's own public settings endpoint. Cached for the page's lifetime —
+// the answer only changes when someone edits the dashboard, and the button is
+// not worth a round trip per click.
+//
+// Unreachable is treated as enabled: a network blip should not hide a working
+// button, and the OAuth redirect gives its own error if it really is off.
+let googleEnabled = null;
+async function googleProviderEnabled() {
+    if (googleEnabled !== null) return googleEnabled;
+    try {
+        const res = await fetch(`${SUPABASE_URL}/auth/v1/settings`, {
+            headers: { apikey: SUPABASE_ANON_KEY }
+        });
+        if (!res.ok) return true;
+        const settings = await res.json();
+        googleEnabled = Boolean(settings && settings.external && settings.external.google);
+        return googleEnabled;
+    } catch {
+        return true;
+    }
+}
+
 function isAgencyAccount(email) {
     return AGENCY_EMAILS.includes(String(email || '').trim().toLowerCase());
 }
@@ -311,10 +334,14 @@ async function analyzeProfile() {
         if (profileRow && profileRow.tier) tier = profileRow.tier;
         const maxScans = limits[tier] || 1;
 
+        // audit_runs, not audits: the function writes audit_runs itself, so it
+        // is the same number the server will check a moment from now. Reading
+        // `audits` here would show a smaller count than the server sees, and
+        // send people into a limit they were just told they had not reached.
         const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
         const { count, error: countError } = await supabaseClient
-            .from('audits')
-            .select('*', { count: 'exact', head: true })
+            .from('audit_runs')
+            .select('id', { count: 'exact', head: true })
             .eq('user_id', userId)
             .gte('created_at', since);
 
@@ -940,6 +967,18 @@ document.addEventListener('DOMContentLoaded', () => {
     // Supabase handles the OAuth round trip; the provider must be enabled in
     // Supabase → Authentication → Providers → Google, with this site's URL in
     // the redirect allow-list.
+    //
+    // signInWithOAuth does not check whether the provider is actually enabled.
+    // It builds the authorize URL and navigates there, so when the provider is
+    // off the visitor is thrown off the site onto a raw Supabase error page —
+    //
+    //     {"code":404,"error_code":"validation_failed",
+    //      "msg":"Unsupported provider: provider is not enabled"}
+    //
+    // — with no way back except the back button, and nothing on our side to
+    // catch it, because by then the page is gone. Asking /auth/v1/settings
+    // first costs one small request and keeps that failure inside the modal,
+    // next to the email form that does work.
     const googleSignInBtn = document.getElementById('googleSignInBtn');
     if (googleSignInBtn) {
         googleSignInBtn.addEventListener('click', async () => {
@@ -950,6 +989,12 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             googleSignInBtn.disabled = true;
             try {
+                if (!(await googleProviderEnabled())) {
+                    authMessage.textContent = 'Google sign-in is not available yet — please use email below.';
+                    authMessage.style.color = '#ef4444';
+                    googleSignInBtn.disabled = false;
+                    return;
+                }
                 const { error } = await supabaseClient.auth.signInWithOAuth({
                     provider: 'google',
                     options: { redirectTo: window.location.origin + window.location.pathname }
